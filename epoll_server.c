@@ -79,17 +79,16 @@ int epfd;
 //服务器计数器系列
 double recv_packet_num = 0;			//收到的数据包数,即handler拆解出一个数据包的个数
 double server_packet_num = 0;		//服务器创建的数据包数,发送可能不成功，但确实拷贝进了sdbuf里
-double broadcast_packet_num = 0;		//广播产生的数据包数，目前仅仅统计被拷贝至sdbuf的数据包个数
-double broadcast_msg_cpy_num = 0;	//广播试图进行数据包拷贝的次数
-double broadcast_num = 0;			//调用广播的次数
+double broadcast_packet_num = 0;	//广播产生的数据包数，目前仅仅统计被拷贝至sdbuf的数据包个数
+double msg_cpy_num = 0;				//试图进行数据包拷贝的次数
 double consum_packet_num = 0;		//消费的数据包数
 double drop_packet_num = 0;			//丢包数，只记录进行广播时因缓冲区挤满放不下而drop的数据包，暂未记录丢弃服务器发送数据包的个数和拒绝非法包的个数
 double current_connection_num = 0;	//当前的连接数，是TCP确定的连接数，不是accept的连接数
 double sum_connection_num = 0;		//总计连接数，也是TCP确定的连接数
-double error_disconnect_num = 0;		//致命错误导致断开的连接数目，包括TCP错误，系统调用错误，业务违规
+double error_disconnect_num = 0;	//致命错误导致断开的连接数目，包括TCP错误，系统调用错误，业务违规
 double normal_disconnect_num = 0;	//正常断开的连接数目
-double close_accept_num = 0;			//服务器在accept后立即close的连接数，是在conns名单满员的情况下拒绝的
-double recv_chat_packet_num = 0;		//收到的chat数据包个数
+double close_accept_num = 0;		//服务器在accept后立即close的连接数，是在conns名单满员的情况下拒绝的
+double recv_chat_packet_num = 0;	//收到的chat数据包个数
 
 long double work_time = 0;					//开始收到第一个任意请求的时间至最后一个数据包处理完的用时
 long double first_pkt_recv_time = 0;
@@ -99,9 +98,8 @@ long double accept_time = 0;				//进行accept并初始化连接并发送注册�
 long double process_time = 0;				//处理一个收到的数据包用的时间,在收到任意数据包并放入分拣中心开始，到该数据包被完成使用，即将被消费
 long double chat_packet_process_time = 0;	//处理一个收到的chat数据包用的时间,在收到chat数据包并放入分拣中心开始，到该数据包被完成使用，即将被消费
 long double regis_packet_process_time = 0;	//处理一个收到的regis数据包用的时间,在收到regis数据包并放入分拣中心开始，到该数据包被完成使用，即将被消费
-long double broadcast_time = 0;			//进行全部广播的总时间
-long double broadcast_flush_time = 0;		//广播而进行flsuh的时间
-long double broadcast_msg_cpy_time = 0;	//广播而进行数据包拷贝的时间
+long double flush_time = 0;					//进行flsuh的时间
+long double msg_cpy_time = 0;				//进行数据包拷贝的时间
 
 
 //结构体设计rclen和sdlen是显式设计，因为不太好给二进制数据包设定哨兵，这种做法能使得更安全，代码编写更方便
@@ -135,6 +133,7 @@ Conn* fail_list[MAX_CLIENTS];
 
 int notice(Conn* conn, uint8_t type, const char* buf, int len);
 int packet_dispatch(Conn* conn);
+int flush(Conn* conn);
 
 //微秒级时间戳
 uint64_t current_us() {
@@ -268,18 +267,22 @@ int recv_clear(Conn* conn) {
 }
 
 //将一条数据完整的搬进conn，并进行指针偏移
-void msg_cpy(char*buf, int length, Conn* conn) {
-	//如果连接的用户态缓冲区不足，就直接放弃这个包,执行静默丢包
+//如果成功，就返回1，失败返回-1
+int msg_cpy(char*buf, int length, Conn* conn) {
+	//如果连接的用户态缓冲区不足，就先尝试一次flush，如果flush后还是没办法拷贝，就直接放弃这个包,执行静默丢包
 	//不可以说能塞多少塞多少，这会导致没塞下的包被丢失后，客户端协议永远没办法解析完整这个包，实际上导致解析错乱，把别的数据包的消息头拿去解析了
 	if (SDBUF_SIZE - conn->sdlen < length) {
-		LOG(LOG_WARN,conn->fd,"Client:%.*s space no enough,drop packet", conn->name_len, conn->name);
-		drop_packet_num++;
-		return;
+		flush(conn);
+		if (SDBUF_SIZE - conn->sdlen < length) {
+			LOG(LOG_WARN, conn->fd, "Client:%.*s space no enough,drop packet", conn->name_len, conn->name);
+			drop_packet_num++;
+			return -1;
+		}
 	}
 	memcpy(conn->sdbuf + conn->sdlen, buf, length);
 	conn->sdlen += length;
 
-	broadcast_packet_num++;
+	return 1;
 }
 
 //发送：三种结果，内核缓冲区满send终止，sdbuf完全发送，或者两种同时发生
@@ -329,7 +332,6 @@ int send_clear(Conn* conn) {
 	conn->sdlen -= sent;
 	return sent;
 }
-//当broadcast的时候调用，用来尝试发送数据，如果发送不完，而唯一发不完的正常情况就是内核发送缓冲区满了导致sdbuf堆积严重
 //当main调用的时候，就是复核，这时候的发送的内核缓冲区可用，再次尝试发送
 int flush(Conn* conn) {
 	//返回-1代表这个链接已经关闭，不可再用，上级程序应该采取其他操作
@@ -360,39 +362,23 @@ int flush(Conn* conn) {
 	return 1;
 }
 
-//广播
+//广播 
 //遍历整个conns列表，如果不是空的，也不是消息发送者本人，就进行发送，用flush能更好的发送（使用send清理sdbuf，还可以进行状态注册）
-void broadcast(int fd,char*buf,int length){
-	uint64_t msg_cpy_begin = current_us();
-	for (int i = 0; i < MAX_CLIENTS; i++) {
-		//检查链接状态
-		if (conns[i].status == STA_READY) {
-			//检查槽位是否有链接
-			if (conns[i].fd != -1 && conns[i].fd != fd) {
-				msg_cpy(buf, length, &conns[i]);
-				broadcast_msg_cpy_num++;
-			}
-		}
-	}
-	broadcast_msg_cpy_time += current_us() - msg_cpy_begin;
 
+void flush_all() {
 	uint64_t flush_begin = current_us();
 	for (int i = 0; i < MAX_CLIENTS; i++) {
-		//检查链接状态
-		if (conns[i].status == STA_READY) {
-			//检查槽位是否有链接
-			if (conns[i].fd != -1 && conns[i].fd != fd) {
-				int n = flush(&conns[i]);
-				if (n == -1) {
-					conns[i].status = STA_ERROR;
-					report(&conns[i]);
-				}
+		//检查链接状态,槽位是否有链接，发送缓冲区是否有堆积数据
+		if (conns[i].status == STA_READY && conns[i].fd != -1 && conns[i].sdlen != 0) {
+			int n = flush(&conns[i]);
+			if (n == -1) {
+				conns[i].status = STA_ERROR;
+				report(&conns[i]);
 			}
 		}
 	}
-	broadcast_flush_time += current_us() - flush_begin;
-
-}//这里其实有一个点可以优化，把msg_cpyg过的连接放入一个临时名单，后续的flush可以用这个名单直接检查sdlen，不用遍历
+	flush_time += current_us() - flush_begin;
+}
 
 //recv和send板块只负责尽可能从缓冲区拿出和放入数据，而拿出数据是不是一条数据包，发送的是不是一条数据包他们不处理
 
@@ -594,10 +580,20 @@ int packet_dispatch(Conn* conn) {
 
 		LOG(LOG_DEBUG,conn->fd,"%.*s:%.*s", conn->name_len, buf + 9, ntohl(body_len) - 4 - conn->name_len, buf + 4 + 1 + 4 + conn->name_len);
 		
-		uint64_t broadcast_time_begin = current_us();
-		broadcast(conn->fd, buf, length);
-		broadcast_time += current_us() - broadcast_time_begin;
-		broadcast_num++;
+		uint64_t msg_cpy_begin = current_us();
+		for (int i = 0; i < MAX_CLIENTS; i++) {
+			//检查链接状态
+			if (conns[i].status == STA_READY) {
+				//检查槽位是否有链接并且不是发送者本身
+				if (conns[i].fd != -1 && conns[i].fd != conn->fd) {
+					if (msg_cpy(buf, length, &conns[i]) != -1)broadcast_packet_num++;
+					msg_cpy_num++;
+				}
+			}
+		}
+		msg_cpy_time += current_us() - msg_cpy_begin;
+
+		//broadcast_num++;
 
 		return 1;
 	}
@@ -729,7 +725,7 @@ int main() {
 	signal(SIGPIPE, SIG_IGN);
 
 	//设置日志等级
-	log_set_level(LOG_DEBUG);
+	log_set_level(LOG_INFO);
 
 	//创建服务器文件描述符，IPV4,TCP协议
 	int server_fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -833,6 +829,7 @@ int main() {
 			LOG(LOG_ERROR, server_fd, "epoll_wait error");
 			continue;
 		}
+
 		for (int i = 0; i < n; i++) {
 			Conn* conn = events[i].data.ptr;
 			
@@ -846,33 +843,35 @@ int main() {
 			}
 			//是否为信号fd，如果是，则进入终结模式
 			else if (conn == &signalfd_conn) {
+
+				flush_all();
+
 				//从最后一个包，至得到终结信号的这段时间不要
 				epoll_wait_time -= current_us() - last_pkt_consume_time;
 				/*服务器计数器系列
 				double recv_packet_num = 0;			//收到的数据包数,即handler拆解出一个数据包的个数
 				double server_packet_num = 0;		//服务器创建的数据包数,发送可能不成功，但确实拷贝进了sdbuf里
-				double broadcast_packet_num = 0;		//广播产生的数据包数，目前仅仅统计被拷贝至sdbuf的数据包个数
-				double broadcast_msg_cpy_num = 0;	//广播试图进行数据包拷贝的次数
-				double broadcast_num = 0;			//调用广播的次数
+				double broadcast_packet_num = 0;	//广播产生的数据包数，目前仅仅统计被拷贝至sdbuf的数据包个数
+				double msg_cpy_num = 0;				//试图进行数据包拷贝的次数
 				double consum_packet_num = 0;		//消费的数据包数
 				double drop_packet_num = 0;			//丢包数，只记录进行广播时因缓冲区挤满放不下而drop的数据包，暂未记录丢弃服务器发送数据包的个数和拒绝非法包的个数
+				double current_connection_num = 0;	//当前的连接数，是TCP确定的连接数，不是accept的连接数
 				double sum_connection_num = 0;		//总计连接数，也是TCP确定的连接数
-				double error_disconnect_num = 0;		//致命错误导致断开的连接数目，包括TCP错误，系统调用错误，业务违规
+				double error_disconnect_num = 0;	//致命错误导致断开的连接数目，包括TCP错误，系统调用错误，业务违规
 				double normal_disconnect_num = 0;	//正常断开的连接数目
-				double close_accept_num = 0;			//服务器在accept后立即close的连接数，是在conns名单满员的情况下拒绝的
-				double recv_chat_packet_num = 0;		//收到的chat数据包个数
-
-				 long double work_time = 0;					//开始收到第一个任意请求的时间至最后一个数据包处理完的用时
-				 long double first_pkt_recv_time = 0;
-				 long double last_pkt_consume_time = 0;
-				 long double epoll_wait_time = 0;			//epoll阻塞在epoll_wait上的时间
-				 long double accept_time = 0;				//进行accept并初始化连接并发送注册请求的总用时
-				 long double process_time = 0;				//处理一个收到的数据包用的时间,在收到任意数据包并放入分拣中心开始，到该数据包被完成使用，即将被消费
-				 long double chat_packet_process_time = 0;	//处理一个收到的chat数据包用的时间,在收到chat数据包并放入分拣中心开始，到该数据包被完成使用，即将被消费
-				 long double regis_packet_process_time = 0;	//处理一个收到的regis数据包用的时间,在收到regis数据包并放入分拣中心开始，到该数据包被完成使用，即将被消费
-				 long double broadcast_time = 0;			//进行全部广播的总时间
-				 long double broadcast_flush_time = 0;		//广播而进行flsuh的时间
-				 long double broadcast_msg_cpy_time = 0;	//广播而进行数据包拷贝的时间
+				double close_accept_num = 0;		//服务器在accept后立即close的连接数，是在conns名单满员的情况下拒绝的
+				double recv_chat_packet_num = 0;	//收到的chat数据包个数
+				
+				long double work_time = 0;					//开始收到第一个任意请求的时间至最后一个数据包处理完的用时
+				long double first_pkt_recv_time = 0;
+				long double last_pkt_consume_time = 0;
+				long double epoll_wait_time = 0;			//epoll阻塞在epoll_wait上的时间
+				long double accept_time = 0;				//进行accept并初始化连接并发送注册请求的总用时
+				long double process_time = 0;				//处理一个收到的数据包用的时间,在收到任意数据包并放入分拣中心开始，到该数据包被完成使用，即将被消费
+				long double chat_packet_process_time = 0;	//处理一个收到的chat数据包用的时间,在收到chat数据包并放入分拣中心开始，到该数据包被完成使用，即将被消费
+				long double regis_packet_process_time = 0;	//处理一个收到的regis数据包用的时间,在收到regis数据包并放入分拣中心开始，到该数据包被完成使用，即将被消费
+				long double flush_time = 0;					//进行flsuh的时间
+				long double msg_cpy_time = 0;				//进行数据包拷贝的时间
 				*/
 				work_time = last_pkt_consume_time - first_pkt_recv_time;
 				//work_time主要包括四个部分，epollwait等待的时间，进行新连接accept的时间，接收数据包的时间，处理数据包的时间，小的部分包括epoll分发的时间和消费数据包的时间
@@ -888,20 +887,7 @@ int main() {
 					chat_packet_process_time / process_time
 				);
 				printf("=============================\n");
-				printf("在处理聊天数据包中，进行广播的时间占比：%Lf\n在广播中进行拷贝占比：%Lf\n在广播中刷新缓冲区时间占比：%Lf\n聊天数据包平均处理时间：%Lf\n",
-					broadcast_time / chat_packet_process_time,
-					broadcast_msg_cpy_time / broadcast_time,
-					broadcast_flush_time / broadcast_time,
-					chat_packet_process_time / (long double)recv_chat_packet_num
-				);
-				printf("=============================\n");
-				printf("在%f次广播中，产生了%f个数据包\n因缓冲区积满而无法拷贝数据包的个数：%f\n广播包成功率%f，丢包率%f\n",
-					broadcast_num,
-					broadcast_packet_num,
-					drop_packet_num,
-					broadcast_packet_num / broadcast_msg_cpy_num,
-					drop_packet_num / broadcast_msg_cpy_num
-				);
+
 				printf("=============================\n"); 
 				printf("共收到%f个数据包，其中chat数据包个数为：%f，占比：%f\n",
 					recv_packet_num,
@@ -961,6 +947,9 @@ int main() {
 			}
 
 		}
+
+		flush_all();
+
 		//事件响应轮结束，故障链接统一清理
 		for (int i = 0; i < MAX_CLIENTS; i++) {
 			if (fail_list[i] != NULL) {
@@ -969,21 +958,8 @@ int main() {
 			}
 			else if (fail_list[i] == NULL)break;
 		}
-		//printf("recv_packet_num=%lld\nserver_packet_num=%lld\nbroadcast_packet_num=%lld\nconsum_packet_num=%lld\ndrop_packet_num=%lld\ncurrent_connection_num=%lld\nsum_connection_num=%lld\nnormal_disconnect_num=%lld\nerror_disconnect_num=%lld\nclose_accept_num=%lld\n",
-		//	recv_packet_num,
-		//	server_packet_num,
-		//	broadcast_packet_num,
-		//	consum_packet_num,
-		//	drop_packet_num,
-		//	current_connection_num,
-		//	sum_connection_num,
-		//	normal_disconnect_num,
-		//	error_disconnect_num,
-		//	close_accept_num
-		//);
 	}
-	//暂未设定如何关闭服务器
-	LOG(LOG_INFO, server_fd, "Server offline\n");
+	LOG(LOG_INFO, server_fd, "Server offline");
 	close(server_fd);
 	return 0;
 }

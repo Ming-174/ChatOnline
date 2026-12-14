@@ -1,6 +1,6 @@
 #!/bin/bash
 
-CLIENTS=250
+CLIENTS=1000
 RUNNING_TIME=60
 
 pids=()
@@ -30,3 +30,5 @@ do
 wait "$pid"
 
 done
+
+python3 data_handler.py
